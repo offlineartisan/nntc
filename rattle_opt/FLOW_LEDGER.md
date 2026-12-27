@@ -1,7 +1,7 @@
 # Flow Ledger: `richgel999/nntc`
 
 ## Step 1: Repo, Baseline & Exploration
-- Cloned `https://github.com/richgel999/nntc.git` (`main` at `8e18640`) to `/home/offlineartisan/code/rattle-scratchpad/nntc`.
+- Cloned `https://github.com/richgel999/nntc.git` (`main` at `8e18640`) to `<repo>`.
 - Verified `Apache-2.0` license for root and `shared/bc_pack.h`. No AI ban, no DCO/CLA, no open PRs.
 - Built baseline `nntc_cpu_check` and `nntc_encode` (CPU + CUDA 13.5.37 with `-fmad=false` and `-ffp-contract=off`) cleanly.
 - Verified exhaustively across all `32,640` `(r0 > r1)` pairs and all `k in 0..levels` for `bits in 4..8`:
