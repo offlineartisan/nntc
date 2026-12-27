@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: Apache-2.0
+#![targets("x86_64-linux")]
+#![total]
+
+//! C ABI bridge exporting proved `nntc_base` and `nntc_opt` BC4 kernels.
+
+use nntc_base::{bc4_ep_round_base, bc4_pack_base, bc4_select_8way_f32_base, bc4_shift_minmax_base};
+use nntc_opt::{bc4_ep_round_opt, bc4_pack_opt, bc4_select_8way_f32_opt, bc4_shift_minmax_opt};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nntc_bc4_ep_round_base(k: u8, bits: u8) -> u8
+    requires { (4 ≤ bits) × (bits ≤ 8) × (k < 2 ^ bits) }
+    ensures { result ≡ specs.ep_round_spec k bits }
+{
+    bc4_ep_round_base(k, bits)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nntc_bc4_ep_round_opt(k: u8, bits: u8) -> u8
+    requires { (4 ≤ bits) × (bits ≤ 8) × (k < 2 ^ bits) }
+    ensures { result ≡ specs.ep_round_spec k bits }
+{
+    bc4_ep_round_opt(k, bits)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nntc_bc4_shift_minmax_base(v: &[u8], bits: u8, ks: &mut [u8]) -> u16
+    requires { (4 ≤ bits) × (bits ≤ 8) × (16 ≤ length v.now) × (16 ≤ length ks.old) }
+    ensures { length ks.new ≡ length ks.old }
+{
+    let (kmin, kmax) = bc4_shift_minmax_base(v, bits, ks);
+    (kmin as u16) + ((kmax as u16) << 8)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nntc_bc4_shift_minmax_opt(v: &[u8], bits: u8, ks: &mut [u8]) -> u16
+    requires { (4 ≤ bits) × (bits ≤ 8) × (16 ≤ length v.now) × (16 ≤ length ks.old) }
+    ensures { length ks.new ≡ length ks.old }
+{
+    let (kmin, kmax) = bc4_shift_minmax_opt(v, bits, ks);
+    (kmin as u16) + ((kmax as u16) << 8)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nntc_bc4_pack_base(r0: u8, r1: u8, sels: &[u8]) -> u64
+    requires { 16 ≤ length sels.now }
+    ensures { result ≡ specs.bc4_block_spec r0 r1 sels.now }
+{
+    bc4_pack_base(r0, r1, sels)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nntc_bc4_pack_opt(r0: u8, r1: u8, sels: &[u8]) -> u64
+    requires { 16 ≤ length sels.now }
+    ensures { result ≡ specs.bc4_block_spec r0 r1 sels.now }
+{
+    bc4_pack_opt(r0, r1, sels)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nntc_bc4_select_8way_f32_base(
+    targets: &[f32],
+    pal: &[f32],
+    sels: &mut [u8],
+) -> f64
+    requires { (16 ≤ length targets.now) × (8 ≤ length pal.now) × (16 ≤ length sels.old) }
+    ensures { length sels.new ≡ length sels.old }
+{
+    bc4_select_8way_f32_base(targets, pal, sels)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nntc_bc4_select_8way_f32_opt(
+    targets: &[f32],
+    pal: &[f32],
+    sels: &mut [u8],
+) -> f64
+    requires { (16 ≤ length targets.now) × (8 ≤ length pal.now) × (16 ≤ length sels.old) }
+    ensures { length sels.new ≡ length sels.old }
+{
+    bc4_select_8way_f32_opt(targets, pal, sels)
+}

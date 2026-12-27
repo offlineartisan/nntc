@@ -1,0 +1,51 @@
+-- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use length, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from RattleIeee.Float use Float, canonical_nan, canonicalize
+from native.List use get_or
+from Rattle.nntc_base.crate.given use
+    bc4_pack_base-given,
+    bc4_select_8way_f32_base-given,
+    bc4_shift_minmax_base-given
+from Rattle.nntc_base.specs use
+    bc4_err_prefix, bc4_f32_scan, bc4_pack_prefix, kmax_prefix, kmin_prefix, shift_at
+
+abbrev pub bc4_shift_minmax_base {𝓁} : bc4_shift_minmax_base-given {𝓁, _}
+bc4_shift_minmax_base = record {
+    loop-t = λ now.
+        (1 ≤ now.t) × (now.t ≤ 16)
+        × (length now.ks.old ≡ length now.args.ks.old)
+        × (now.kmin ≡ kmin_prefix now.v.now (8 - now.bits) (now.t - 1))
+        × (now.kmax ≡ kmax_prefix now.v.now (8 - now.bits) (now.t - 1))
+        × ((i : ℕ) → i < now.t → get_or now.ks.old i 0 ≡ shift_at now.v.now (8 - now.bits) i);
+    loop-t-measure = λ now. 16 - now.t;
+}
+
+abbrev pub bc4_pack_base {𝓁} : bc4_pack_base-given {𝓁, _}
+bc4_pack_base = record {
+    loop-t = λ now.
+        (now.t ≤ 16)
+        × (now.bits < 2 ^ (3 * now.t))
+        × (now.bits ≡ bc4_pack_prefix now.sels.now now.t);
+    loop-t-measure = λ now. 16 - now.t;
+}
+
+abbrev pub bc4_select_8way_f32_base {𝓁} : bc4_select_8way_f32_base-given {𝓁, _}
+bc4_select_8way_f32_base = record {
+    tex = λ now.
+        (now.t ≤ 16)
+        × (length now.sels.old ≡ length now.args.sels.old)
+        × (canonicalize now.err ≡ bc4_err_prefix now.targets.now now.pal.now now.t)
+        × ((i : ℕ) → i < now.t →
+            get_or now.sels.old i 0 ≡ (bc4_f32_scan (get_or now.targets.now i canonical_nan) now.pal.now 7).1);
+    tex-measure = λ now. 16 - now.t;
+    pal = λ now.
+        (1 ≤ now.i) × (now.i ≤ 8)
+        × (now.best_sel < now.i)
+        × (canonicalize now.best_d ≡ (bc4_f32_scan now.target now.pal.now (now.i - 1)).0)
+        × (now.best_sel ≡ (bc4_f32_scan now.target now.pal.now (now.i - 1)).1);
+    pal-measure = λ now. 8 - now.i;
+}

@@ -1,0 +1,5 @@
+-- SPDX-License-Identifier: Apache-2.0
+pub from Rattle.nntc_base.specs use
+    U64_MOD, abs_diff_f32, bc4_block_spec, bc4_err_prefix, bc4_f32_scan,
+    bc4_pack_prefix, clane_f32, ep_round_spec, kmax_prefix, kmin_prefix,
+    lane_f32, max16_congr, min16_congr, shift_at, zero64

@@ -1,0 +1,77 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Specifications for nntc BC4 block encoding kernels (shared/bc_pack.h:95-176).
+-- Re-exports shared primitives from `@rattle_dsp_proofs//dsp_core` with zero duplication.
+
+pub from Rattle.dsp_core.specs.Lanes use U64_MOD, clane_f32, lane_f32, zero64
+pub from Rattle.dsp_core.specs.Lemmas.IntSimdLanes use max16_congr, min16_congr
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RattleIeee.Arithmetic use Rounding, add, div, mul, sub
+from RattleIeee.Compare use lt
+from RattleIeee.Float use Float, binary32, binary64, canonical_nan, canonicalize, with_sign
+from RattleIeee.Convert use rounded
+from native.Bool use ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false
+from std.List use List
+
+-- ============================================================================
+-- 1. Regime A: Quantization shift, min/max, endpoint rounding & 3-bit packing
+-- ============================================================================
+
+abbrev pub shift_at : List ℕ → ℕ → ℕ → ℕ
+shift_at v shift i = get_or v i 0 / (2 ^ shift)
+
+abbrev pub kmin_prefix : List ℕ → ℕ → ℕ → ℕ
+kmin_prefix v shift zero = shift_at v shift 0
+kmin_prefix v shift (suc k) =
+    let prev = kmin_prefix v shift k in
+    let x = shift_at v shift (suc k) in
+    cond (ltb x prev) x prev
+
+abbrev pub kmax_prefix : List ℕ → ℕ → ℕ → ℕ
+kmax_prefix v shift zero = shift_at v shift 0
+kmax_prefix v shift (suc k) =
+    let prev = kmax_prefix v shift k in
+    let x = shift_at v shift (suc k) in
+    cond (ltb prev x) x prev
+
+abbrev pub ep_round_spec : ℕ → ℕ → ℕ
+ep_round_spec k bits =
+    let levels = 2 ^ bits - 1 in
+    (k * 255 + levels / 2) / levels
+
+abbrev pub bc4_pack_prefix : List ℕ → ℕ → ℕ
+bc4_pack_prefix _ zero = 0
+bc4_pack_prefix sels (suc n) =
+    bc4_pack_prefix sels n + ((get_or sels n 0) % 8) * (2 ^ (3 * n))
+
+abbrev pub bc4_block_spec : ℕ → ℕ → List ℕ → ℕ
+bc4_block_spec r0 r1 sels = r0 + r1 * 256 + bc4_pack_prefix sels 16 * 65536
+
+-- ============================================================================
+-- 2. Regime B: Exact IEEE-754 float32 nearest-entry search & float64 error sum
+-- ============================================================================
+
+abbrev pub abs_diff_f32 : Float → Float → Float
+abs_diff_f32 p t = with_sign false (sub binary32 p t)
+
+-- Strict-`<` scan over palette indices `0..=k`, matching shared/bc_pack.h:162-170.
+-- Returns `(canonicalized best_d, best_sel)`.
+abbrev pub bc4_f32_scan : Float → List Float → ℕ → Float × ℕ
+bc4_f32_scan t pal zero = (canonicalize (abs_diff_f32 (get_or pal 0 canonical_nan) t), 0)
+bc4_f32_scan t pal (suc k) =
+    let prev = bc4_f32_scan t pal k in
+    let d = canonicalize (abs_diff_f32 (get_or pal (suc k) canonical_nan) t) in
+    cond (lt d prev.0) (d, suc k) prev
+
+-- Sequential IEEE-754 binary64 squared error accumulation over the first `n` texels,
+-- matching shared/bc_pack.h:172 (`err += (double)best_d * (double)best_d`).
+abbrev pub bc4_err_prefix : List Float → List Float → ℕ → Float
+bc4_err_prefix _ _ zero = zero64
+bc4_err_prefix targets pal (suc n) =
+    let prev = bc4_err_prefix targets pal n in
+    let bd = (bc4_f32_scan (get_or targets n canonical_nan) pal 7).0 in
+    let d64 = canonicalize (rounded binary64 bd) in
+    let sq = canonicalize (mul binary64 d64 d64) in
+    canonicalize (add binary64 prev sq)

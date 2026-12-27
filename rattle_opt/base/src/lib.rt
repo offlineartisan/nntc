@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: Apache-2.0
+#![targets("x86_64-linux")]
+#![total]
+
+//! Faithful scalar baseline kernels for `richgel999/nntc` (`shared/bc_pack.h:95-176`).
+//! Covers Regime A quantization/min-max/endpoint rounding/3-bit packing and Regime B
+//! exact IEEE-754 float32 16x8 nearest-entry search with sequential binary64 squared error.
+
+use dsp_core::{add64, f32_to_f64, mul64, sub32};
+
+ghost { from native.List use get_or };
+ghost { from RattleIeee.Float use canonical_nan, canonicalize };
+
+#[inline(always)]
+pub fn bc4_ep_round_base(k: u8, bits: u8) -> u8
+    requires { (4 ≤ bits) × (bits ≤ 8) × (k < 2 ^ bits) }
+    ensures { result ≡ specs.ep_round_spec k bits }
+{
+    let levels: u32 = (1_u32 << (bits as u32)) - 1_u32;
+    (((k as u32) * 255_u32 + (levels >> 1_u32)) / levels) as u8
+}
+
+pub fn bc4_shift_minmax_base(v: &[u8], bits: u8, ks: &mut [u8]) -> (u8, u8)
+    requires { (4 ≤ bits) × (bits ≤ 8) × (16 ≤ length v.now) × (16 ≤ length ks.old) }
+    ensures same_len { length ks.new ≡ length ks.old }
+    ensures kmin_eq { result.0 ≡ specs.kmin_prefix v.now (8 - bits) 15 }
+    ensures kmax_eq { result.1 ≡ specs.kmax_prefix v.now (8 - bits) 15 }
+    ensures ks_eq {
+        (i : ℕ) → i < 16 → get_or ks.new i 0 ≡ specs.shift_at v.now (8 - bits) i
+    }
+{
+    let shift: u8 = 8 - bits;
+    let k0: u8 = v[0] >> shift;
+    ks[0] = k0;
+    let mut kmin: u8 = k0;
+    let mut kmax: u8 = k0;
+    let mut t: usize = 1;
+    while t < 16 {
+        let k: u8 = v[t] >> shift;
+        ks[t] = k;
+        if k < kmin {
+            kmin = k;
+        }
+        if k > kmax {
+            kmax = k;
+        }
+        t += 1;
+    }
+    (kmin, kmax)
+}
+
+#[inline(always)]
+pub fn bc4_pack_base(r0: u8, r1: u8, sels: &[u8]) -> u64
+    requires { 16 ≤ length sels.now }
+    ensures { result ≡ specs.bc4_block_spec r0 r1 sels.now }
+{
+    let mut bits: u64 = 0;
+    let mut t: usize = 0;
+    while t < 16 {
+        let s: u64 = (sels[t] & 7) as u64;
+        bits += s << (3 * t);
+        t += 1;
+    }
+    (r0 as u64) + ((r1 as u64) << 8) + (bits << 16)
+}
+
+#[inline(always)]
+fn abs_diff_f32_scalar(p: f32, t: f32) -> f32
+    ensures { canonicalize result ≡ canonicalize (specs.abs_diff_f32 p t) }
+{
+    sub32(p, t).abs()
+}
+
+pub fn bc4_select_8way_f32_base(targets: &[f32], pal: &[f32], sels: &mut [u8]) -> f64
+    requires { (16 ≤ length targets.now) × (8 ≤ length pal.now) × (16 ≤ length sels.old) }
+    ensures same_len { length sels.new ≡ length sels.old }
+    ensures err_eq { canonicalize result ≡ specs.bc4_err_prefix targets.now pal.now 16 }
+    ensures sel_eq {
+        (i : ℕ) → i < 16 →
+            get_or sels.new i 0
+            ≡ (specs.bc4_f32_scan (get_or targets.now i canonical_nan) pal.now 7).1
+    }
+{
+    let mut err: f64 = 0.0;
+    let mut t: usize = 0;
+    'tex: while t < 16 {
+        let target: f32 = targets[t];
+        let mut best_d: f32 = abs_diff_f32_scalar(pal[0], target);
+        let mut best_sel: u8 = 0;
+        let mut i: usize = 1;
+        'pal: while i < 8 {
+            let d: f32 = abs_diff_f32_scalar(pal[i], target);
+            if d < best_d {
+                best_d = d;
+                best_sel = i as u8;
+            }
+            i += 1;
+        }
+        sels[t] = best_sel;
+        let d64: f64 = f32_to_f64(best_d);
+        err = add64(err, mul64(d64, d64));
+        t += 1;
+    }
+    err
+}
+
+#[test]
+fn test_base_bc4()
+    panics_only_if { ⊤ }
+{
+    assert!(bc4_ep_round_base(0, 8) == 0);
+    assert!(bc4_ep_round_base(255, 8) == 255);
+    assert!(bc4_ep_round_base(15, 4) == 255);
+    assert!(bc4_ep_round_base(1, 4) == 17);
+
+    let v: [u8; 16] = [0, 17, 34, 51, 68, 85, 102, 119, 136, 153, 170, 187, 204, 221, 238, 255];
+    let mut ks: [u8; 16] = [0; 16];
+    let (kmin, kmax) = bc4_shift_minmax_base(&v, 4, &mut ks);
+    assert!(kmin == 0 && kmax == 15);
+    assert!(ks[15] == 15 && ks[1] == 1);
+
+    let mut sels: [u8; 16] = [0; 16];
+    let pal: [f32; 8] = [2.0, 0.0, 12.0 / 7.0, 10.0 / 7.0, 8.0 / 7.0, 6.0 / 7.0, 4.0 / 7.0, 2.0 / 7.0];
+    let targets: [f32; 16] = [1.0; 16];
+    let _err = bc4_select_8way_f32_base(&targets, &pal, &mut sels);
+    assert!(sels[0] == 5 && sels[15] == 5);
+    let blk = bc4_pack_base(2, 0, &sels);
+    assert!((blk & 0xFF) == 2 && ((blk >> 8) & 0xFF) == 0 && ((blk >> 16) & 7) == 5);
+}

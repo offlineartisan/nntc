@@ -1,0 +1,425 @@
+-- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, bit_or, cond, drop, eqb, false, inl, inr, leb, length, ltb,
+    max, min, not, pos, refl, take, true, ℕ, ⊤, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌>◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_powers
+from Rattle.core.specs.Lemmas.Numbers.Simd use lanes
+from Rattle.dsp_core.specs.Lemmas.BitPackAlgebra use pack3_16_hierarchical
+from Rattle.dsp_core.specs.Lemmas.Canon use
+    add-canon-l, add-canon-r, canon, canon-idem, lt_canon_l, lt_canon_r, mul-canon-l, mul-canon-r, rounded-canon
+from Rattle.dsp_core.specs.Lemmas.IntSimdLanes use
+    get_elem_to_get_or, mask_len8, max16_congr, max16_u8_fold, min16_congr, min16_u8_fold
+from Rattle.dsp_core.specs.Lemmas.ScheduleAlgebra use bit_and_two_pow_sub_one
+from Rattle.dsp_core.specs.Lemmas.SimdLanes use
+    get_or-map-lt, get_or_replicate, simd_abs, simd_f32_op, simd_lt, simd_select, splat_lane_eq,
+    u_bin_lane, u_splat_lane
+from Rattle.nntc_base.specs use
+    abs_diff_f32, bc4_err_prefix, bc4_f32_scan, bc4_pack_prefix, clane_f32,
+    kmax_prefix, kmin_prefix, lane_f32, shift_at, zero64
+from Rattle.nntc_opt.crate.needs use
+    abs_diff_f32x8-returns-goal,
+    bc4_pack_opt-returns-goal,
+    bc4_select_8way_f32_opt-pal-preserved-goal,
+    bc4_select_8way_f32_opt-returns-clause-err_eq-goal,
+    bc4_select_8way_f32_opt-returns-clause-sel_eq-goal,
+    bc4_shift_minmax_opt-returns-clause-kmax_eq-goal,
+    bc4_shift_minmax_opt-returns-clause-kmin_eq-goal,
+    bc4_shift_minmax_opt-returns-clause-ks_eq-goal
+from RattleIeee.Arithmetic use add, mul, sub
+from RattleIeee.Compare use lt
+from RattleIeee.Convert use rounded
+from RattleIeee.Float use Float, binary32, binary64, canonical_nan, canonicalize, with_sign
+from Rattle.core.specs.Numbers.Simd use bools
+from native.List use elements, get_elem?, get_or, lengths, set
+from std.List use ◌∷◌
+from std.Option use some
+from std.Path use ap, sym, ◌∙◌
+
+pub ruleset default_tactic = (
+    auto, with_elements, with_powers, elements, lengths, lanes, canon,
+    bit_and_two_pow_sub_one, u_bin_lane, u_splat_lane, get_or-map-lt, get_or_replicate
+)
+
+-- ============================================================================
+-- Helper lemmas
+-- ============================================================================
+
+elem_to_get_or_f32 : (xs : List Float) (i : ℕ) (v : Float) → get_elem? xs i ≡ some v → v ≡ get_or xs i canonical_nan
+elem_to_get_or_f32 [] _ _ h = grind only (h)
+elem_to_get_or_f32 (_ ∷ _) zero _ h = grind only (h)
+elem_to_get_or_f32 (_ ∷ xs) (suc i) v h = elem_to_get_or_f32 xs i v h
+
+abs_canon_idem : (x : Float) → canonicalize (with_sign false (canonicalize x)) ≡ canonicalize (with_sign false x)
+abs_canon_idem x = grind
+
+scan_sel_le : (t : Float) (pal : List Float) (k : ℕ) → (bc4_f32_scan t pal k).1 ≤ k
+scan_sel_le _ _ zero = omega
+scan_sel_le t pal (suc k) =
+    let ih = scan_sel_le t pal k in
+    grind only (ih)
+
+-- One lane of bc4_select_8way_f32_opt's loop step.
+select_step_lemma :
+    (pal : List Float) (target p_i bd_cur : Float) (bs_cur i : ℕ) (d_i : Float) (m : Bool) (bd_next : Float) (bs_next : ℕ)
+    → (canonicalize d_i ≡ canonicalize (abs_diff_f32 p_i target))
+    → (m ≡ lt d_i bd_cur)
+    → (bd_next ≡ cond m d_i bd_cur)
+    → (bs_next ≡ cond m i bs_cur)
+    → (canonicalize bd_cur ≡ (bc4_f32_scan target pal (i - 1)).0)
+    → (bs_cur ≡ (bc4_f32_scan target pal (i - 1)).1)
+    → (1 ≤ i)
+    → (p_i ≡ get_or pal i canonical_nan)
+    → (canonicalize bd_next ≡ (bc4_f32_scan target pal i).0)
+      × (bs_next ≡ (bc4_f32_scan target pal i).1)
+select_step_lemma pal target p_i bd_cur bs_cur i d_i m bd_next bs_next hd hm hbd hbs hcur_d hcur_s hi hp =
+    let i_cur : suc (i - 1) ≡ i = omega hi in
+    let u_scan = ap (bc4_f32_scan target pal) i_cur in
+    let e_p = ap (λ idx. get_or pal idx canonical_nan) i_cur in
+    let lt_eq : lt d_i bd_cur ≡ lt (canonicalize (abs_diff_f32 (get_or pal (suc (i - 1)) canonical_nan) target)) (bc4_f32_scan target pal (i - 1)).0 =
+        sym (lt_canon_l d_i bd_cur)
+        ∙ sym (lt_canon_r (canonicalize d_i) bd_cur)
+        ∙ ap (λ x. lt x (canonicalize bd_cur)) hd
+        ∙ ap (λ x. lt (canonicalize (abs_diff_f32 x target)) (canonicalize bd_cur)) (hp ∙ sym e_p)
+        ∙ ap (λ y. lt (canonicalize (abs_diff_f32 (get_or pal (suc (i - 1)) canonical_nan) target)) y) hcur_d in
+    let hm' : m ≡ lt (canonicalize (abs_diff_f32 (get_or pal (suc (i - 1)) canonical_nan) target)) (bc4_f32_scan target pal (i - 1)).0 = hm ∙ lt_eq in
+    ( grind only (u_scan, hm', hbd, hd, hp, e_p, hcur_d)
+    , grind only (u_scan, hm', hbs, i_cur, hcur_s)
+    )
+
+-- One sequential f64 squared-error accumulation step.
+err_acc_step :
+    (targets pal : List Float) (n : ℕ) (acc elem d64 sq next : Float)
+    → (canonicalize acc ≡ bc4_err_prefix targets pal n)
+    → (canonicalize elem ≡ (bc4_f32_scan (get_or targets n canonical_nan) pal 7).0)
+    → (d64 ≡ rounded binary64 elem)
+    → (canonicalize sq ≡ mul binary64 d64 d64)
+    → (canonicalize next ≡ add binary64 acc sq)
+    → canonicalize next ≡ bc4_err_prefix targets pal (suc n)
+err_acc_step targets pal n acc elem d64 sq next hacc helem hd64 hsq hnext =
+    let bd_val = (bc4_f32_scan (get_or targets n canonical_nan) pal 7).0 in
+    let d64_spec = rounded binary64 bd_val in
+    let sq_spec = mul binary64 (canonicalize d64_spec) (canonicalize d64_spec) in
+    let d_eq : d64 ≡ d64_spec = hd64 ∙ sym (rounded-canon binary64 elem) ∙ ap (rounded binary64) helem in
+    let s_eq : canonicalize sq ≡ sq_spec =
+        hsq ∙ ap (λ x. mul binary64 x x) d_eq
+        ∙ sym (mul-canon-l binary64 d64_spec d64_spec)
+        ∙ sym (mul-canon-r binary64 (canonicalize d64_spec) d64_spec) in
+    let inner : canonicalize next ≡ add binary64 (bc4_err_prefix targets pal n) (canonicalize sq_spec) =
+        hnext
+        ∙ sym (add-canon-l binary64 acc sq)
+        ∙ sym (add-canon-r binary64 (canonicalize acc) sq)
+        ∙ ap (λ e. add binary64 e (canonicalize sq)) hacc
+        ∙ ap (λ s. add binary64 (bc4_err_prefix targets pal n) s) s_eq
+        ∙ sym (add-canon-r binary64 (bc4_err_prefix targets pal n) sq_spec) in
+    sym (canon-idem next) ∙ ap canonicalize inner
+
+kmin_step_min : (v : List ℕ) (sh k : ℕ) → min (kmin_prefix v sh k) (shift_at v sh (suc k)) ≡ kmin_prefix v sh (suc k)
+kmin_step_min v sh k = grind
+
+kmax_step_max : (v : List ℕ) (sh k : ℕ) → max (kmax_prefix v sh k) (shift_at v sh (suc k)) ≡ kmax_prefix v sh (suc k)
+kmax_step_max v sh k = grind
+
+kmin_eq_fold16 :
+    (v : List ℕ) (sh : ℕ)
+    → min (min (min (min (min (min (min (min (min (min (min (min (min (min (min
+        (shift_at v sh 0) (shift_at v sh 1)) (shift_at v sh 2)) (shift_at v sh 3))
+        (shift_at v sh 4)) (shift_at v sh 5)) (shift_at v sh 6)) (shift_at v sh 7))
+        (shift_at v sh 8)) (shift_at v sh 9)) (shift_at v sh 10)) (shift_at v sh 11))
+        (shift_at v sh 12)) (shift_at v sh 13)) (shift_at v sh 14)) (shift_at v sh 15)
+      ≡ kmin_prefix v sh 15
+kmin_eq_fold16 v sh = grind only (kmin_step_min v sh 0, kmin_step_min v sh 1, kmin_step_min v sh 2, kmin_step_min v sh 3,
+    kmin_step_min v sh 4, kmin_step_min v sh 5, kmin_step_min v sh 6, kmin_step_min v sh 7,
+    kmin_step_min v sh 8, kmin_step_min v sh 9, kmin_step_min v sh 10, kmin_step_min v sh 11,
+    kmin_step_min v sh 12, kmin_step_min v sh 13, kmin_step_min v sh 14)
+
+kmax_eq_fold16 :
+    (v : List ℕ) (sh : ℕ)
+    → max (max (max (max (max (max (max (max (max (max (max (max (max (max (max
+        (shift_at v sh 0) (shift_at v sh 1)) (shift_at v sh 2)) (shift_at v sh 3))
+        (shift_at v sh 4)) (shift_at v sh 5)) (shift_at v sh 6)) (shift_at v sh 7))
+        (shift_at v sh 8)) (shift_at v sh 9)) (shift_at v sh 10)) (shift_at v sh 11))
+        (shift_at v sh 12)) (shift_at v sh 13)) (shift_at v sh 14)) (shift_at v sh 15)
+      ≡ kmax_prefix v sh 15
+kmax_eq_fold16 v sh = grind only (kmax_step_max v sh 0, kmax_step_max v sh 1, kmax_step_max v sh 2, kmax_step_max v sh 3,
+    kmax_step_max v sh 4, kmax_step_max v sh 5, kmax_step_max v sh 6, kmax_step_max v sh 7,
+    kmax_step_max v sh 8, kmax_step_max v sh 9, kmax_step_max v sh 10, kmax_step_max v sh 11,
+    kmax_step_max v sh 12, kmax_step_max v sh 13, kmax_step_max v sh 14)
+
+-- ============================================================================
+-- 1. bc4_shift_minmax_opt
+-- ============================================================================
+
+pub bc4_shift_minmax_opt-returns-clause-kmin_eq {𝓁} : bc4_shift_minmax_opt-returns-clause-kmin_eq-goal {𝓁}
+bc4_shift_minmax_opt-returns-clause-kmin_eq known =
+    let vk_at : (l : ℕ) → l < 16 → get_or known.shr-vk.result l 0 ≡ shift_at known.args.v.now (8 - known.args.bits) l =
+        λ l hl.
+            let sh_eq = known.shift.is in
+            let sh_lt8 : known.shift.result < 8 = omega (sh_eq, known.requires.0, known.requires.1) in
+            let sp = u_splat_lane 16 known.shift.result l known.splat.result known.splat.ensures.value hl in
+            let lb = u_bin_lane _ known.from_slice-vb.result known.splat.result known.shr-vk.result l known.shr-vk.ensures.value omega omega in
+            let lv : get_or known.from_slice-vb.result l 0 ≡ get_or known.args.v.now l 0 =
+                grind (elements, lengths, known.from_slice-vb.ensures.value, hl) in
+            grind only (sh_eq, sh_lt8, sp, lb, lv) in
+    let p0_lt : get_or known.shr-vk.result 0 0 < 256 =
+        grind (with_elements, known.shr-vk.range-lanes, vk_at 0 omega) in
+    let fmin = min16_u8_fold known.shr-vk.result known.shr-vk.range-length p0_lt in
+    known.reduce_min-kmin.ensures.value ∙ fmin
+    ∙ min16_congr _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+        (vk_at 0 omega) (vk_at 1 omega) (vk_at 2 omega) (vk_at 3 omega)
+        (vk_at 4 omega) (vk_at 5 omega) (vk_at 6 omega) (vk_at 7 omega)
+        (vk_at 8 omega) (vk_at 9 omega) (vk_at 10 omega) (vk_at 11 omega)
+        (vk_at 12 omega) (vk_at 13 omega) (vk_at 14 omega) (vk_at 15 omega)
+    ∙ kmin_eq_fold16 known.args.v.now (8 - known.args.bits)
+
+pub bc4_shift_minmax_opt-returns-clause-kmax_eq {𝓁} : bc4_shift_minmax_opt-returns-clause-kmax_eq-goal {𝓁}
+bc4_shift_minmax_opt-returns-clause-kmax_eq known =
+    let vk_at : (l : ℕ) → l < 16 → get_or known.shr-vk.result l 0 ≡ shift_at known.args.v.now (8 - known.args.bits) l =
+        λ l hl.
+            let sh_eq = known.shift.is in
+            let sh_lt8 : known.shift.result < 8 = omega (sh_eq, known.requires.0, known.requires.1) in
+            let sp = u_splat_lane 16 known.shift.result l known.splat.result known.splat.ensures.value hl in
+            let lb = u_bin_lane _ known.from_slice-vb.result known.splat.result known.shr-vk.result l known.shr-vk.ensures.value omega omega in
+            let lv : get_or known.from_slice-vb.result l 0 ≡ get_or known.args.v.now l 0 =
+                grind (elements, lengths, known.from_slice-vb.ensures.value, hl) in
+            grind only (sh_eq, sh_lt8, sp, lb, lv) in
+    let fmax = max16_u8_fold known.shr-vk.result known.shr-vk.range-length in
+    known.reduce_max-kmax.ensures.value ∙ fmax
+    ∙ max16_congr _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+        (vk_at 0 omega) (vk_at 1 omega) (vk_at 2 omega) (vk_at 3 omega)
+        (vk_at 4 omega) (vk_at 5 omega) (vk_at 6 omega) (vk_at 7 omega)
+        (vk_at 8 omega) (vk_at 9 omega) (vk_at 10 omega) (vk_at 11 omega)
+        (vk_at 12 omega) (vk_at 13 omega) (vk_at 14 omega) (vk_at 15 omega)
+    ∙ kmax_eq_fold16 known.args.v.now (8 - known.args.bits)
+
+pub bc4_shift_minmax_opt-returns-clause-ks_eq {𝓁} : bc4_shift_minmax_opt-returns-clause-ks_eq-goal {𝓁}
+bc4_shift_minmax_opt-returns-clause-ks_eq known =
+    λ i hi.
+        let sh_eq = known.shift.is in
+        let sh_lt8 : known.shift.result < 8 = omega (sh_eq, known.requires.0, known.requires.1) in
+        let sp = u_splat_lane 16 known.shift.result i known.splat.result known.splat.ensures.value hi in
+        let lb = u_bin_lane _ known.from_slice-vb.result known.splat.result known.shr-vk.result i known.shr-vk.ensures.value omega omega in
+        let lv : get_or known.from_slice-vb.result i 0 ≡ get_or known.args.v.now i 0 =
+            grind (elements, lengths, known.from_slice-vb.ensures.value, hi) in
+        let cp : get_or known.args.ks.new i 0 ≡ get_or known.shr-vk.result i 0 =
+            grind (elements, lengths, known.end-ks, known.copy_to_slice.ensures.value, known.shr-vk.range-length, hi) in
+        grind only (cp, sh_eq, sh_lt8, sp, lb, lv)
+
+-- ============================================================================
+-- 2. bc4_pack_opt (reuses dsp_core pack3_16_hierarchical)
+-- ============================================================================
+
+pub bc4_pack_opt-returns {𝓁} : bc4_pack_opt-returns-goal {𝓁}
+bc4_pack_opt-returns known =
+    let hp = pack3_16_hierarchical
+        known.s0.result known.s1.result known.s2.result known.s3.result
+        known.s4.result known.s5.result known.s6.result known.s7.result
+        known.s8.result known.s9.result known.s10.result known.s11.result
+        known.s12.result known.s13.result known.s14.result known.s15.result in
+    let e0  : known.s0.result  ≡ get_or known.args.sels.now 0 0  % 8 = grind only (known.s0.is,  bit_and_two_pow_sub_one 3 _, get_elem_to_get_or known.args.sels.now 0  known.element-sels.value    known.element-sels.is) in
+    let e1  : known.s1.result  ≡ get_or known.args.sels.now 1 0  % 8 = grind only (known.s1.is,  bit_and_two_pow_sub_one 3 _, get_elem_to_get_or known.args.sels.now 1  known.element-sels-2.value  known.element-sels-2.is) in
+    let e2  : known.s2.result  ≡ get_or known.args.sels.now 2 0  % 8 = grind only (known.s2.is,  bit_and_two_pow_sub_one 3 _, get_elem_to_get_or known.args.sels.now 2  known.element-sels-3.value  known.element-sels-3.is) in
+    let e3  : known.s3.result  ≡ get_or known.args.sels.now 3 0  % 8 = grind only (known.s3.is,  bit_and_two_pow_sub_one 3 _, get_elem_to_get_or known.args.sels.now 3  known.element-sels-4.value  known.element-sels-4.is) in
+    let e4  : known.s4.result  ≡ get_or known.args.sels.now 4 0  % 8 = grind only (known.s4.is,  bit_and_two_pow_sub_one 3 _, get_elem_to_get_or known.args.sels.now 4  known.element-sels-5.value  known.element-sels-5.is) in
+    let e5  : known.s5.result  ≡ get_or known.args.sels.now 5 0  % 8 = grind only (known.s5.is,  bit_and_two_pow_sub_one 3 _, get_elem_to_get_or known.args.sels.now 5  known.element-sels-6.value  known.element-sels-6.is) in
+    let e6  : known.s6.result  ≡ get_or known.args.sels.now 6 0  % 8 = grind only (known.s6.is,  bit_and_two_pow_sub_one 3 _, get_elem_to_get_or known.args.sels.now 6  known.element-sels-7.value  known.element-sels-7.is) in
+    let e7  : known.s7.result  ≡ get_or known.args.sels.now 7 0  % 8 = grind only (known.s7.is,  bit_and_two_pow_sub_one 3 _, get_elem_to_get_or known.args.sels.now 7  known.element-sels-8.value  known.element-sels-8.is) in
+    let e8  : known.s8.result  ≡ get_or known.args.sels.now 8 0  % 8 = grind only (known.s8.is,  bit_and_two_pow_sub_one 3 _, get_elem_to_get_or known.args.sels.now 8  known.element-sels-9.value  known.element-sels-9.is) in
+    let e9  : known.s9.result  ≡ get_or known.args.sels.now 9 0  % 8 = grind only (known.s9.is,  bit_and_two_pow_sub_one 3 _, get_elem_to_get_or known.args.sels.now 9  known.element-sels-10.value known.element-sels-10.is) in
+    let e10 : known.s10.result ≡ get_or known.args.sels.now 10 0 % 8 = grind only (known.s10.is, bit_and_two_pow_sub_one 3 _, get_elem_to_get_or known.args.sels.now 10 known.element-sels-11.value known.element-sels-11.is) in
+    let e11 : known.s11.result ≡ get_or known.args.sels.now 11 0 % 8 = grind only (known.s11.is, bit_and_two_pow_sub_one 3 _, get_elem_to_get_or known.args.sels.now 11 known.element-sels-12.value known.element-sels-12.is) in
+    let e12 : known.s12.result ≡ get_or known.args.sels.now 12 0 % 8 = grind only (known.s12.is, bit_and_two_pow_sub_one 3 _, get_elem_to_get_or known.args.sels.now 12 known.element-sels-13.value known.element-sels-13.is) in
+    let e13 : known.s13.result ≡ get_or known.args.sels.now 13 0 % 8 = grind only (known.s13.is, bit_and_two_pow_sub_one 3 _, get_elem_to_get_or known.args.sels.now 13 known.element-sels-14.value known.element-sels-14.is) in
+    let e14 : known.s14.result ≡ get_or known.args.sels.now 14 0 % 8 = grind only (known.s14.is, bit_and_two_pow_sub_one 3 _, get_elem_to_get_or known.args.sels.now 14 known.element-sels-15.value known.element-sels-15.is) in
+    let e15 : known.s15.result ≡ get_or known.args.sels.now 15 0 % 8 = grind only (known.s15.is, bit_and_two_pow_sub_one 3 _, get_elem_to_get_or known.args.sels.now 15 known.element-sels-16.value known.element-sels-16.is) in
+    let b0 : known.s0.result < 8 = grind only (e0) in
+    let b1 : known.s1.result < 8 = grind only (e1) in
+    let b2 : known.s2.result < 8 = grind only (e2) in
+    let b3 : known.s3.result < 8 = grind only (e3) in
+    let b4 : known.s4.result < 8 = grind only (e4) in
+    let b5 : known.s5.result < 8 = grind only (e5) in
+    let b6 : known.s6.result < 8 = grind only (e6) in
+    let b7 : known.s7.result < 8 = grind only (e7) in
+    let b8 : known.s8.result < 8 = grind only (e8) in
+    let b9 : known.s9.result < 8 = grind only (e9) in
+    let b10 : known.s10.result < 8 = grind only (e10) in
+    let b11 : known.s11.result < 8 = grind only (e11) in
+    let b12 : known.s12.result < 8 = grind only (e12) in
+    let b13 : known.s13.result < 8 = grind only (e13) in
+    let b14 : known.s14.result < 8 = grind only (e14) in
+    let b15 : known.s15.result < 8 = grind only (e15) in
+    let pack_lin : known.pack48.result
+                   ≡ known.s0.result
+                     + known.s1.result * 8 + known.s2.result * 64 + known.s3.result * 512
+                     + known.s4.result * 4096 + known.s5.result * 32768 + known.s6.result * 262144 + known.s7.result * 2097152
+                     + known.s8.result * 16777216 + known.s9.result * 134217728 + known.s10.result * 1073741824 + known.s11.result * 8589934592
+                     + known.s12.result * 68719476736 + known.s13.result * 549755813888 + known.s14.result * 4398046511104 + known.s15.result * 35184372088832 =
+        grind only (with_powers, hp, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15,
+            known.p0.is, known.p1.is, known.p2.is, known.p3.is, known.lo24.is,
+            known.p4.is, known.p5.is, known.p6.is, known.p7.is, known.hi24.is, known.pack48.is) in
+    let pack_lt : known.pack48.result < 281474976710656 =
+        grind only (pack_lin, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15) in
+    let pack_eq : known.pack48.result ≡ bc4_pack_prefix known.args.sels.now 16 =
+        grind only (with_powers, pack_lin, e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15) in
+    grind only (with_powers, pack_eq, pack_lt, known.ranges.r0, known.ranges.r1)
+
+-- ============================================================================
+-- 3. abs_diff_f32x8
+-- ============================================================================
+
+pub abs_diff_f32x8-returns {𝓁} : abs_diff_f32x8-returns-goal {𝓁}
+abs_diff_f32x8-returns known =
+    λ l hl.
+        let l_sub : clane_f32 known.sub.result l ≡ sub binary32 (lane_f32 known.args.vp l) (lane_f32 known.args.vt l) =
+            simd_f32_op (sub binary32) known.args.vp known.args.vt known.sub.result l known.sub.ensures.value omega omega in
+        let l_abs : lane_f32 known.abs.result l ≡ with_sign false (lane_f32 known.sub.result l) =
+            simd_abs known.sub.result known.abs.result l known.abs.ensures.value omega in
+        ap canonicalize l_abs
+        ∙ sym (abs_canon_idem (lane_f32 known.sub.result l))
+        ∙ ap (λ x. canonicalize (with_sign false x)) l_sub
+
+-- ============================================================================
+-- 4. bc4_select_8way_f32_opt
+-- ============================================================================
+
+pub bc4_select_8way_f32_opt-pal-preserved {𝓁} : bc4_select_8way_f32_opt-pal-preserved-goal {𝓁}
+bc4_select_8way_f32_opt-pal-preserved known =
+    let inv = known.pal.invariant in
+    let p_ev = elem_to_get_or_f32 known.args.pal.now known.pal.i known.element-pal-2.value known.element-pal-2.is in
+    let lanes_ok : (l : ℕ) → l < 8 →
+        (clane_f32 known.select-bd0.result l ≡ (bc4_f32_scan (get_or known.args.targets.now l canonical_nan) known.args.pal.now (known.i.result - 1)).0)
+        × (get_or known.select-bs0.result l 0 ≡ (bc4_f32_scan (get_or known.args.targets.now l canonical_nan) known.args.pal.now (known.i.result - 1)).1)
+        × (clane_f32 known.select-bd1.result l ≡ (bc4_f32_scan (get_or known.args.targets.now (8 + l) canonical_nan) known.args.pal.now (known.i.result - 1)).0)
+        × (get_or known.select-bs1.result l 0 ≡ (bc4_f32_scan (get_or known.args.targets.now (8 + l) canonical_nan) known.args.pal.now (known.i.result - 1)).1) =
+        λ l hl.
+            let prev = inv.6 l hl in
+            let sp_p = splat_lane_eq 8 known.element-pal-2.value known.splat-vpi.result l known.splat-vpi.ensures.value hl in
+            let sp_i = u_splat_lane 8 known.pal.i l known.splat-vi.result known.splat-vi.ensures.value hl in
+            let vt0_l : get_or known.from_slice-vt0.result l canonical_nan ≡ get_or known.args.targets.now l canonical_nan =
+                grind (elements, lengths, known.from_slice-vt0.ensures.value, hl) in
+            let vt1_l : get_or known.from_slice-vt1.result l canonical_nan ≡ get_or known.args.targets.now (8 + l) canonical_nan =
+                grind (elements, lengths, known.split_at.ensures.rest, known.from_slice-vt1.ensures.value, hl) in
+            let d0_eq : canonicalize (lane_f32 known.abs_diff_f32x8-d0.result l) ≡ canonicalize (abs_diff_f32 known.element-pal-2.value (get_or known.args.targets.now l canonical_nan)) =
+                known.abs_diff_f32x8-d0.ensures.value l hl
+                ∙ ap (λ x. canonicalize (abs_diff_f32 x (get_or known.from_slice-vt0.result l canonical_nan))) sp_p
+                ∙ ap (λ y. canonicalize (abs_diff_f32 known.element-pal-2.value y)) vt0_l in
+            let d1_eq : canonicalize (lane_f32 known.abs_diff_f32x8-d1.result l) ≡ canonicalize (abs_diff_f32 known.element-pal-2.value (get_or known.args.targets.now (8 + l) canonical_nan)) =
+                known.abs_diff_f32x8-d1.ensures.value l hl
+                ∙ ap (λ x. canonicalize (abs_diff_f32 x (get_or known.from_slice-vt1.result l canonical_nan))) sp_p
+                ∙ ap (λ y. canonicalize (abs_diff_f32 known.element-pal-2.value y)) vt1_l in
+            let m0_eq = simd_lt known.abs_diff_f32x8-d0.result known.pal.bd0 known.simd_lt-m0.result l known.simd_lt-m0.ensures.value omega omega in
+            let m1_eq = simd_lt known.abs_diff_f32x8-d1.result known.pal.bd1 known.simd_lt-m1.result l known.simd_lt-m1.ensures.value omega omega in
+            let ml0 : l < length (bools known.simd_lt-m0.result) =
+                mask_len8 lt known.abs_diff_f32x8-d0.result known.pal.bd0 known.simd_lt-m0.result l known.simd_lt-m0.ensures.value known.abs_diff_f32x8-d0.range-length inv.2 hl in
+            let ml1 : l < length (bools known.simd_lt-m1.result) =
+                mask_len8 lt known.abs_diff_f32x8-d1.result known.pal.bd1 known.simd_lt-m1.result l known.simd_lt-m1.ensures.value known.abs_diff_f32x8-d1.range-length inv.3 hl in
+            let sbd0 = simd_select known.simd_lt-m0.result known.abs_diff_f32x8-d0.result known.pal.bd0 known.select-bd0.result l known.select-bd0.ensures.value ml0 omega omega in
+            let sbd1 = simd_select known.simd_lt-m1.result known.abs_diff_f32x8-d1.result known.pal.bd1 known.select-bd1.result l known.select-bd1.ensures.value ml1 omega omega in
+            let sbs0 : get_or known.select-bs0.result l 0 ≡ cond (get_or (bools known.simd_lt-m0.result) l false) known.pal.i (get_or known.pal.bs0 l 0) =
+                grind only (lanes, known.select-bs0.ensures.value, hl, ml0, known.splat-vi.range-length, inv.4, sp_i) in
+            let sbs1 : get_or known.select-bs1.result l 0 ≡ cond (get_or (bools known.simd_lt-m1.result) l false) known.pal.i (get_or known.pal.bs1 l 0) =
+                grind only (lanes, known.select-bs1.ensures.value, hl, ml1, known.splat-vi.range-length, inv.5, sp_i) in
+            let i_eq : known.i.result - 1 ≡ known.pal.i = omega known.i.is in
+            let r0 = select_step_lemma
+                known.args.pal.now (get_or known.args.targets.now l canonical_nan) known.element-pal-2.value
+                (lane_f32 known.pal.bd0 l) (get_or known.pal.bs0 l 0) known.pal.i
+                (lane_f32 known.abs_diff_f32x8-d0.result l)
+                (get_or (bools known.simd_lt-m0.result) l false) (lane_f32 known.select-bd0.result l) (get_or known.select-bs0.result l 0)
+                d0_eq m0_eq sbd0 sbs0 prev.0 prev.1 inv.0 p_ev in
+            let r1 = select_step_lemma
+                known.args.pal.now (get_or known.args.targets.now (8 + l) canonical_nan) known.element-pal-2.value
+                (lane_f32 known.pal.bd1 l) (get_or known.pal.bs1 l 0) known.pal.i
+                (lane_f32 known.abs_diff_f32x8-d1.result l)
+                (get_or (bools known.simd_lt-m1.result) l false) (lane_f32 known.select-bd1.result l) (get_or known.select-bs1.result l 0)
+                d1_eq m1_eq sbd1 sbs1 prev.2 prev.3 inv.0 p_ev in
+            ( grind only (r0.0, i_eq)
+            , grind only (r0.1, i_eq)
+            , grind only (r1.0, i_eq)
+            , grind only (r1.1, i_eq)
+            ) in
+    ( omega known.i.is, omega known.i.is
+    , known.select-bd0.range-length, known.select-bd1.range-length
+    , known.select-bs0.range-length, known.select-bs1.range-length
+    , lanes_ok )
+
+pub bc4_select_8way_f32_opt-returns-clause-sel_eq {𝓁} : bc4_select_8way_f32_opt-returns-clause-sel_eq-goal {𝓁}
+bc4_select_8way_f32_opt-returns-clause-sel_eq known =
+    λ i hi.
+        let pinv = known.pal.invariant in
+        let i7 : known.pal.i - 1 ≡ 7 = omega (pinv.1, known.pal-test.is) in
+        let cases : (i < 8) ⊎ (8 ≤ i) = omega in
+        elim cases
+            [ inl lt8 ↦
+                let b0 = (pinv.6 i lt8).1 ∙ ap (λ k. (bc4_f32_scan (get_or known.args.targets.now i canonical_nan) known.args.pal.now k).1) i7 in
+                let b_lt : get_or known.pal.bs0 i 0 < 256 =
+                    let sl = scan_sel_le (get_or known.args.targets.now i canonical_nan) known.args.pal.now 7 in
+                    grind only (b0, sl) in
+                let lc = ap (λ xs. get_or xs i 0) known.cast.ensures.value ∙ get_or-map-lt _ known.pal.bs0 i 0 0 omega in
+                let cp : get_or known.args.sels.new i 0 ≡ get_or known.cast.result i 0 =
+                    grind (elements, lengths, known.end-sels, known.split_at_mut-s_lo.ensures.writes_back, known.end-s_lo, known.copy_to_slice.ensures.value, known.cast.range-length, lt8) in
+                grind only (cp, lc, b_lt, b0)
+            | inr ge8 ↦
+                let l : ℕ = i - 8 in
+                let hl : l < 8 = omega in
+                let i_eq : 8 + l ≡ i = omega in
+                let b1 = (pinv.6 l hl).3 ∙ ap (λ k. (bc4_f32_scan (get_or known.args.targets.now (8 + l) canonical_nan) known.args.pal.now k).1) i7 in
+                let b_lt : get_or known.pal.bs1 l 0 < 256 =
+                    let sl = scan_sel_le (get_or known.args.targets.now (8 + l) canonical_nan) known.args.pal.now 7 in
+                    grind only (b1, sl) in
+                let lc = ap (λ xs. get_or xs l 0) known.cast-2.ensures.value ∙ get_or-map-lt _ known.pal.bs1 l 0 0 omega in
+                let cp : get_or known.args.sels.new i 0 ≡ get_or known.cast-2.result l 0 =
+                    grind (elements, lengths, known.end-sels, known.split_at_mut-s_lo.ensures.writes_back, known.end-s_lo, known.end-s_hi, known.copy_to_slice.ensures.value, known.copy_to_slice-2.ensures.value, known.cast.range-length, known.cast-2.range-length, ge8, hi) in
+                grind only (cp, lc, b_lt, b1, i_eq)
+            ]
+
+pub bc4_select_8way_f32_opt-returns-clause-err_eq {𝓁} : bc4_select_8way_f32_opt-returns-clause-err_eq-goal {𝓁}
+bc4_select_8way_f32_opt-returns-clause-err_eq known =
+    let pinv = known.pal.invariant in
+    let i7 : known.pal.i - 1 ≡ 7 = omega (pinv.1, known.pal-test.is) in
+    let t = known.args.targets.now in
+    let p = known.args.pal.now in
+    let a0_eq : (l : ℕ) → l < 8 → canonicalize (get_or known.to_array-a0.result l canonical_nan) ≡ (bc4_f32_scan (get_or t l canonical_nan) p 7).0 =
+        λ l hl.
+            ap (λ xs. canonicalize (get_or xs l canonical_nan)) known.to_array-a0.ensures.value
+            ∙ (pinv.6 l hl).0
+            ∙ ap (λ k. (bc4_f32_scan (get_or t l canonical_nan) p k).0) i7 in
+    let a1_eq : (l : ℕ) → l < 8 → canonicalize (get_or known.to_array-a1.result l canonical_nan) ≡ (bc4_f32_scan (get_or t (8 + l) canonical_nan) p 7).0 =
+        λ l hl.
+            ap (λ xs. canonicalize (get_or xs l canonical_nan)) known.to_array-a1.ensures.value
+            ∙ (pinv.6 l hl).2
+            ∙ ap (λ k. (bc4_f32_scan (get_or t (8 + l) canonical_nan) p k).0) i7 in
+    let e0  = ap canonicalize (elem_to_get_or_f32 known.to_array-a0.result 0 known.element-a0.value   known.element-a0.is)   ∙ a0_eq 0 omega in
+    let e1  = ap canonicalize (elem_to_get_or_f32 known.to_array-a0.result 1 known.element-a0-2.value known.element-a0-2.is) ∙ a0_eq 1 omega in
+    let e2  = ap canonicalize (elem_to_get_or_f32 known.to_array-a0.result 2 known.element-a0-3.value known.element-a0-3.is) ∙ a0_eq 2 omega in
+    let e3  = ap canonicalize (elem_to_get_or_f32 known.to_array-a0.result 3 known.element-a0-4.value known.element-a0-4.is) ∙ a0_eq 3 omega in
+    let e4  = ap canonicalize (elem_to_get_or_f32 known.to_array-a0.result 4 known.element-a0-5.value known.element-a0-5.is) ∙ a0_eq 4 omega in
+    let e5  = ap canonicalize (elem_to_get_or_f32 known.to_array-a0.result 5 known.element-a0-6.value known.element-a0-6.is) ∙ a0_eq 5 omega in
+    let e6  = ap canonicalize (elem_to_get_or_f32 known.to_array-a0.result 6 known.element-a0-7.value known.element-a0-7.is) ∙ a0_eq 6 omega in
+    let e7  = ap canonicalize (elem_to_get_or_f32 known.to_array-a0.result 7 known.element-a0-8.value known.element-a0-8.is) ∙ a0_eq 7 omega in
+    let e8  = ap canonicalize (elem_to_get_or_f32 known.to_array-a1.result 0 known.element-a1.value   known.element-a1.is)   ∙ a1_eq 0 omega in
+    let e9  = ap canonicalize (elem_to_get_or_f32 known.to_array-a1.result 1 known.element-a1-2.value known.element-a1-2.is) ∙ a1_eq 1 omega in
+    let e10 = ap canonicalize (elem_to_get_or_f32 known.to_array-a1.result 2 known.element-a1-3.value known.element-a1-3.is) ∙ a1_eq 2 omega in
+    let e11 = ap canonicalize (elem_to_get_or_f32 known.to_array-a1.result 3 known.element-a1-4.value known.element-a1-4.is) ∙ a1_eq 3 omega in
+    let e12 = ap canonicalize (elem_to_get_or_f32 known.to_array-a1.result 4 known.element-a1-5.value known.element-a1-5.is) ∙ a1_eq 4 omega in
+    let e13 = ap canonicalize (elem_to_get_or_f32 known.to_array-a1.result 5 known.element-a1-6.value known.element-a1-6.is) ∙ a1_eq 5 omega in
+    let e14 = ap canonicalize (elem_to_get_or_f32 known.to_array-a1.result 6 known.element-a1-7.value known.element-a1-7.is) ∙ a1_eq 6 omega in
+    let e15 = ap canonicalize (elem_to_get_or_f32 known.to_array-a1.result 7 known.element-a1-8.value known.element-a1-8.is) ∙ a1_eq 7 omega in
+    let s0  = err_acc_step t p 0  zero64                    known.element-a0.value   known.f32_to_f64-d0.result  known.mul64.result    known.add64-err.result    refl e0  known.f32_to_f64-d0.ensures.value  known.mul64.ensures.value    known.add64-err.ensures.value in
+    let s1  = err_acc_step t p 1  known.add64-err.result    known.element-a0-2.value known.f32_to_f64-d1.result  known.mul64-2.result  known.add64-err-2.result  s0   e1  known.f32_to_f64-d1.ensures.value  known.mul64-2.ensures.value  known.add64-err-2.ensures.value in
+    let s2  = err_acc_step t p 2  known.add64-err-2.result  known.element-a0-3.value known.f32_to_f64-d2.result  known.mul64-3.result  known.add64-err-3.result  s1   e2  known.f32_to_f64-d2.ensures.value  known.mul64-3.ensures.value  known.add64-err-3.ensures.value in
+    let s3  = err_acc_step t p 3  known.add64-err-3.result  known.element-a0-4.value known.f32_to_f64-d3.result  known.mul64-4.result  known.add64-err-4.result  s2   e3  known.f32_to_f64-d3.ensures.value  known.mul64-4.ensures.value  known.add64-err-4.ensures.value in
+    let s4  = err_acc_step t p 4  known.add64-err-4.result  known.element-a0-5.value known.f32_to_f64-d4.result  known.mul64-5.result  known.add64-err-5.result  s3   e4  known.f32_to_f64-d4.ensures.value  known.mul64-5.ensures.value  known.add64-err-5.ensures.value in
+    let s5  = err_acc_step t p 5  known.add64-err-5.result  known.element-a0-6.value known.f32_to_f64-d5.result  known.mul64-6.result  known.add64-err-6.result  s4   e5  known.f32_to_f64-d5.ensures.value  known.mul64-6.ensures.value  known.add64-err-6.ensures.value in
+    let s6  = err_acc_step t p 6  known.add64-err-6.result  known.element-a0-7.value known.f32_to_f64-d6.result  known.mul64-7.result  known.add64-err-7.result  s5   e6  known.f32_to_f64-d6.ensures.value  known.mul64-7.ensures.value  known.add64-err-7.ensures.value in
+    let s7  = err_acc_step t p 7  known.add64-err-7.result  known.element-a0-8.value known.f32_to_f64-d7.result  known.mul64-8.result  known.add64-err-8.result  s6   e7  known.f32_to_f64-d7.ensures.value  known.mul64-8.ensures.value  known.add64-err-8.ensures.value in
+    let s8  = err_acc_step t p 8  known.add64-err-8.result  known.element-a1.value   known.f32_to_f64-d8.result  known.mul64-9.result  known.add64-err-9.result  s7   e8  known.f32_to_f64-d8.ensures.value  known.mul64-9.ensures.value  known.add64-err-9.ensures.value in
+    let s9  = err_acc_step t p 9  known.add64-err-9.result  known.element-a1-2.value known.f32_to_f64-d9.result  known.mul64-10.result known.add64-err-10.result s8   e9  known.f32_to_f64-d9.ensures.value  known.mul64-10.ensures.value known.add64-err-10.ensures.value in
+    let s10 = err_acc_step t p 10 known.add64-err-10.result known.element-a1-3.value known.f32_to_f64-d10.result known.mul64-11.result known.add64-err-11.result s9   e10 known.f32_to_f64-d10.ensures.value known.mul64-11.ensures.value known.add64-err-11.ensures.value in
+    let s11 = err_acc_step t p 11 known.add64-err-11.result known.element-a1-4.value known.f32_to_f64-d11.result known.mul64-12.result known.add64-err-12.result s10  e11 known.f32_to_f64-d11.ensures.value known.mul64-12.ensures.value known.add64-err-12.ensures.value in
+    let s12 = err_acc_step t p 12 known.add64-err-12.result known.element-a1-5.value known.f32_to_f64-d12.result known.mul64-13.result known.add64-err-13.result s11  e12 known.f32_to_f64-d12.ensures.value known.mul64-13.ensures.value known.add64-err-13.ensures.value in
+    let s13 = err_acc_step t p 13 known.add64-err-13.result known.element-a1-6.value known.f32_to_f64-d13.result known.mul64-14.result known.add64-err-14.result s12  e13 known.f32_to_f64-d13.ensures.value known.mul64-14.ensures.value known.add64-err-14.ensures.value in
+    let s14 = err_acc_step t p 14 known.add64-err-14.result known.element-a1-7.value known.f32_to_f64-d14.result known.mul64-15.result known.add64-err-15.result s13  e14 known.f32_to_f64-d14.ensures.value known.mul64-15.ensures.value known.add64-err-15.ensures.value in
+    err_acc_step t p 15 known.add64-err-15.result known.element-a1-8.value known.f32_to_f64-d15.result known.mul64-16.result known.add64-err-16.result s14 e15 known.f32_to_f64-d15.ensures.value known.mul64-16.ensures.value known.add64-err-16.ensures.value

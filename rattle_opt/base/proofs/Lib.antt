@@ -1,0 +1,220 @@
+-- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, bit_or, cond, drop, eqb, false, inl, inr, leb, length, ltb,
+    max, min, not, pos, refl, take, true, ℕ, ⊤, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌>◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_powers
+from Rattle.dsp_core.specs.Lemmas.Canon use
+    add-canon-l, add-canon-r, canon, canon-idem, lt_canon_l, lt_canon_r, mul-canon-l, mul-canon-r, rounded-canon
+from Rattle.dsp_core.specs.Lemmas.FftAlgebra use pow2_mono, pow2_step3
+from Rattle.dsp_core.specs.Lemmas.IntSimdLanes use get_elem_to_get_or
+from Rattle.dsp_core.specs.Lemmas.ScheduleAlgebra use bit_and_two_pow_sub_one
+from Rattle.nntc_base.crate.needs use
+    bc4_pack_base-loop-t-preserved-goal,
+    bc4_pack_base-overflow_add-bits-goal,
+    bc4_select_8way_f32_base-pal-preserved-goal,
+    bc4_select_8way_f32_base-tex-preserved-goal,
+    bc4_shift_minmax_base-loop-t-preserved-goal
+from Rattle.nntc_base.specs use
+    abs_diff_f32, bc4_err_prefix, bc4_f32_scan, bc4_pack_prefix, kmax_prefix, kmin_prefix, shift_at
+from RattleIeee.Arithmetic use add, mul
+from RattleIeee.Compare use lt
+from RattleIeee.Convert use rounded
+from RattleIeee.Float use Float, binary64, canonical_nan, canonicalize, with_sign
+from native.List use elements, get_elem?, get_or, lengths, set
+from std.List use ◌∷◌
+from std.Option use some
+from std.Path use ap, sym, ◌∙◌
+
+pub ruleset default_tactic = (auto, with_elements, with_powers, elements, lengths, canon, bit_and_two_pow_sub_one)
+
+-- ============================================================================
+-- Helper lemmas
+-- ============================================================================
+
+pow3_step : (t : ℕ) → 2 ^ (3 * (t + 1)) ≡ 2 ^ (3 * t) * 8
+pow3_step t =
+    let eq : 3 * (t + 1) ≡ 3 * t + 3 = omega in
+    let s = pow2_step3 (3 * t + 3) omega in
+    let e2 : 3 * t + 3 - 3 ≡ 3 * t = omega in
+    let s2 : 2 ^ (3 * t + 3) ≡ 2 ^ (3 * t) * 8 = grind only (s, e2) in
+    ap (λ n. 2 ^ n) eq ∙ s2
+
+pow3_le48 : (t : ℕ) → t ≤ 16 → 2 ^ (3 * t) ≤ 2 ^ 48
+pow3_le48 t ht = pow2_mono (3 * t) 48 omega
+
+get_or_set_same : {A : Type 0} (xs : List A) (i : ℕ) (v d : A) → i < length xs → get_or (set xs i v) i d ≡ v
+get_or_set_same xs i v d hi = grind only (elements, hi)
+
+get_or_set_other : {A : Type 0} (xs : List A) (i j : ℕ) (v d : A) → i ≢ j → get_or (set xs i v) j d ≡ get_or xs j d
+get_or_set_other xs i j v d hne = grind only (elements, hne)
+
+elem_to_get_or_f32 : (xs : List Float) (i : ℕ) (v : Float) → get_elem? xs i ≡ some v → v ≡ get_or xs i canonical_nan
+elem_to_get_or_f32 [] _ _ h = grind only (h)
+elem_to_get_or_f32 (_ ∷ _) zero _ h = grind only (h)
+elem_to_get_or_f32 (_ ∷ xs) (suc i) v h = elem_to_get_or_f32 xs i v h
+
+-- ============================================================================
+-- Goal proofs for nntc_base
+-- ============================================================================
+
+pub bc4_shift_minmax_base-loop-t-preserved {𝓁} : bc4_shift_minmax_base-loop-t-preserved-goal {𝓁}
+bc4_shift_minmax_base-loop-t-preserved known =
+    let inv = known.loop-t.invariant in
+    let sh_eq : known.shift.result ≡ 8 - known.args.bits = known.shift.is in
+    let t_eq : known.t.result - 1 ≡ suc (known.loop-t.t - 1) = omega in
+    let t_cur : suc (known.loop-t.t - 1) ≡ known.loop-t.t = omega in
+    let k_val : known.k.result ≡ shift_at known.args.v.now (8 - known.args.bits) known.loop-t.t =
+        let ev = get_elem_to_get_or known.args.v.now known.loop-t.t known.element-v-2.value known.element-v-2.is in
+        grind only (known.k.is, sh_eq, ev) in
+    let min_step : known.if-k-kmin.kmin ≡ kmin_prefix known.args.v.now (8 - known.args.bits) (known.t.result - 1) =
+        let u = ap (kmin_prefix known.args.v.now (8 - known.args.bits)) t_eq in
+        let e_x = ap (shift_at known.args.v.now (8 - known.args.bits)) t_cur in
+        elim known.if-k-kmin.branch
+            [ inl w ↦ grind only (u, e_x, inv.3, k_val, w.if-k-kmin.is, w.kmin-is)
+            | inr w ↦ grind only (u, e_x, inv.3, k_val, w.if-k-kmin.is, w.kmin-is)
+            ] in
+    let max_step : known.if-k-kmax.kmax ≡ kmax_prefix known.args.v.now (8 - known.args.bits) (known.t.result - 1) =
+        let u = ap (kmax_prefix known.args.v.now (8 - known.args.bits)) t_eq in
+        let e_x = ap (shift_at known.args.v.now (8 - known.args.bits)) t_cur in
+        elim known.if-k-kmax.branch
+            [ inl w ↦ grind only (u, e_x, inv.4, k_val, w.if-k-kmax.is, w.kmax-is)
+            | inr w ↦ grind only (u, e_x, inv.4, k_val, w.if-k-kmax.is, w.kmax-is)
+            ] in
+    let ks_step : (i : ℕ) → i < known.t.result → get_or (set known.loop-t.ks known.loop-t.t known.k.result) i 0 ≡ shift_at known.args.v.now (8 - known.args.bits) i =
+        λ i hi.
+            let cases : (i < known.loop-t.t) ⊎ (i ≡ known.loop-t.t) = omega in
+            elim cases
+                [ inl lt_i ↦
+                    let g = get_or_set_other known.loop-t.ks known.loop-t.t i known.k.result 0 omega in
+                    g ∙ inv.5 i lt_i
+                | inr eq_i ↦
+                    let len_ok : known.loop-t.t < length known.loop-t.ks = grind (lengths, known.loop-t.ks-keeps_length, known.requires.3, known.loop-t-test.is) in
+                    let g = get_or_set_same known.loop-t.ks known.loop-t.t known.k.result 0 len_ok in
+                    grind only (eq_i, g, k_val)
+                ] in
+    (omega, omega, grind only (lengths, inv.2), min_step, max_step, ks_step)
+
+pub bc4_pack_base-overflow_add-bits {𝓁} : bc4_pack_base-overflow_add-bits-goal {𝓁}
+bc4_pack_base-overflow_add-bits known =
+    let inv = known.loop-t.invariant in
+    let s_lt8 : known.s.result < 8 =
+        let bm = bit_and_two_pow_sub_one 3 known.element-sels.value in
+        grind only (known.s.is, bm) in
+    let p_step : 2 ^ (3 * (known.loop-t.t + 1)) ≡ 2 ^ (3 * known.loop-t.t) * 8 = pow3_step known.loop-t.t in
+    let p_le48 : 2 ^ (3 * (known.loop-t.t + 1)) ≤ 2 ^ 48 = pow3_le48 (known.loop-t.t + 1) omega in
+    let p_le64 : 2 ^ (3 * known.loop-t.t) * 8 ≤ 2 ^ 64 = omega (p_step, p_le48) in
+    let prod_lt : known.s.result * (2 ^ (3 * known.loop-t.t)) < 2 ^ 64 =
+        let h1 : known.s.result * (2 ^ (3 * known.loop-t.t)) ≤ 7 * (2 ^ (3 * known.loop-t.t)) = grind only (s_lt8) in
+        omega (h1, p_le64) in
+    grind only (inv.1, s_lt8, prod_lt, p_step, p_le48)
+
+pub bc4_pack_base-loop-t-preserved {𝓁} : bc4_pack_base-loop-t-preserved-goal {𝓁}
+bc4_pack_base-loop-t-preserved known =
+    let inv = known.loop-t.invariant in
+    let bm = bit_and_two_pow_sub_one 3 known.element-sels.value in
+    let ev = get_elem_to_get_or known.args.sels.now known.loop-t.t known.element-sels.value known.element-sels.is in
+    let s_eq : known.s.result ≡ (get_or known.args.sels.now known.loop-t.t 0) % 8 =
+        grind only (known.s.is, bm, ev) in
+    let s_lt8 : known.s.result < 8 = grind only (known.s.is, bm) in
+    let p_step : 2 ^ (3 * (known.loop-t.t + 1)) ≡ 2 ^ (3 * known.loop-t.t) * 8 = pow3_step known.loop-t.t in
+    let p_le48 : 2 ^ (3 * (known.loop-t.t + 1)) ≤ 2 ^ 48 = pow3_le48 (known.loop-t.t + 1) omega in
+    let prod_lt : known.s.result * (2 ^ (3 * known.loop-t.t)) < 2 ^ 64 =
+        let h1 : known.s.result * (2 ^ (3 * known.loop-t.t)) ≤ 7 * (2 ^ (3 * known.loop-t.t)) = grind only (s_lt8) in
+        omega (h1, p_step, p_le48) in
+    let b_lt : known.bits.result < 2 ^ (3 * known.t.result) =
+        grind only (known.bits.is, known.t.is, inv.1, s_lt8, prod_lt, p_step) in
+    let t_suc : known.t.result ≡ suc known.loop-t.t = omega known.t.is in
+    let b_eq : known.bits.result ≡ bc4_pack_prefix known.args.sels.now known.t.result =
+        let u = ap (bc4_pack_prefix known.args.sels.now) t_suc in
+        grind only (u, known.bits.is, inv.2, s_eq, prod_lt) in
+    (omega known.t.is, b_lt, b_eq)
+
+pub bc4_select_8way_f32_base-pal-preserved {𝓁} : bc4_select_8way_f32_base-pal-preserved-goal {𝓁}
+bc4_select_8way_f32_base-pal-preserved known =
+    let inv = known.pal.invariant in
+    let i_eq : known.i.result - 1 ≡ suc (known.pal.i - 1) = omega known.i.is in
+    let i_cur : suc (known.pal.i - 1) ≡ known.pal.i = omega inv.0 in
+    let ev = elem_to_get_or_f32 known.args.pal.now known.pal.i known.element-pal-2.value known.element-pal-2.is in
+    let d_eq : canonicalize known.abs_diff_f32_scalar-d.result ≡ canonicalize (abs_diff_f32 (get_or known.args.pal.now known.pal.i canonical_nan) known.element-targets.value) =
+        grind only (known.abs_diff_f32_scalar-d.ensures.value, ev) in
+    let u_scan = ap (bc4_f32_scan known.element-targets.value known.args.pal.now) i_eq in
+    let e_p = ap (λ idx. get_or known.args.pal.now idx canonical_nan) i_cur in
+    let lt_eq : lt known.abs_diff_f32_scalar-d.result known.pal.best_d ≡ lt (canonicalize (abs_diff_f32 (get_or known.args.pal.now (suc (known.pal.i - 1)) canonical_nan) known.element-targets.value)) (bc4_f32_scan known.element-targets.value known.args.pal.now (known.pal.i - 1)).0 =
+        sym (lt_canon_l known.abs_diff_f32_scalar-d.result known.pal.best_d)
+        ∙ sym (lt_canon_r (canonicalize known.abs_diff_f32_scalar-d.result) known.pal.best_d)
+        ∙ ap (λ x. lt x (canonicalize known.pal.best_d)) d_eq
+        ∙ ap (λ x. lt (canonicalize (abs_diff_f32 x known.element-targets.value)) (canonicalize known.pal.best_d)) (sym e_p)
+        ∙ ap (λ y. lt (canonicalize (abs_diff_f32 (get_or known.args.pal.now (suc (known.pal.i - 1)) canonical_nan) known.element-targets.value)) y) inv.3 in
+    elim known.if-d-best_d.branch
+        [ inl w ↦
+            let cond_t : lt (canonicalize (abs_diff_f32 (get_or known.args.pal.now (suc (known.pal.i - 1)) canonical_nan) known.element-targets.value)) (bc4_f32_scan known.element-targets.value known.args.pal.now (known.pal.i - 1)).0 ≡ true =
+                sym lt_eq ∙ w.if-d-best_d.is in
+            ( omega known.i.is
+            , omega known.i.is
+            , omega known.i.is
+            , grind only (u_scan, cond_t, e_p, d_eq, w.best_d-is)
+            , grind only (u_scan, cond_t, i_cur, w.best_sel-is)
+            )
+        | inr w ↦
+            let cond_f : lt (canonicalize (abs_diff_f32 (get_or known.args.pal.now (suc (known.pal.i - 1)) canonical_nan) known.element-targets.value)) (bc4_f32_scan known.element-targets.value known.args.pal.now (known.pal.i - 1)).0 ≡ false =
+                sym lt_eq ∙ w.if-d-best_d.is in
+            ( omega known.i.is
+            , omega known.i.is
+            , omega (inv.2, known.i.is)
+            , grind only (u_scan, cond_f, inv.3, w.best_d-is)
+            , grind only (u_scan, cond_f, inv.4, w.best_sel-is)
+            )
+        ]
+
+pub bc4_select_8way_f32_base-tex-preserved {𝓁} : bc4_select_8way_f32_base-tex-preserved-goal {𝓁}
+bc4_select_8way_f32_base-tex-preserved known =
+    let inv = known.tex.invariant in
+    let pinv = known.pal.invariant in
+    let i_is8 : known.pal.i - 1 ≡ 7 = omega (pinv.1, known.pal-test.is) in
+    let ev_t = elem_to_get_or_f32 known.args.targets.now known.tex.t known.element-targets.value known.element-targets.is in
+    let bd_eq : canonicalize known.pal.best_d ≡ (bc4_f32_scan (get_or known.args.targets.now known.tex.t canonical_nan) known.args.pal.now 7).0 =
+        pinv.3 ∙ ap (λ k. (bc4_f32_scan known.element-targets.value known.args.pal.now k).0) i_is8
+        ∙ ap (λ x. (bc4_f32_scan x known.args.pal.now 7).0) ev_t in
+    let bs_eq : known.pal.best_sel ≡ (bc4_f32_scan (get_or known.args.targets.now known.tex.t canonical_nan) known.args.pal.now 7).1 =
+        pinv.4 ∙ ap (λ k. (bc4_f32_scan known.element-targets.value known.args.pal.now k).1) i_is8
+        ∙ ap (λ x. (bc4_f32_scan x known.args.pal.now 7).1) ev_t in
+    let t_suc : known.t.result ≡ suc known.tex.t = omega known.t.is in
+    let bd_val = (bc4_f32_scan (get_or known.args.targets.now known.tex.t canonical_nan) known.args.pal.now 7).0 in
+    let d64_spec = rounded binary64 bd_val in
+    let d64_eq : known.f32_to_f64-d64.result ≡ d64_spec =
+        known.f32_to_f64-d64.ensures.value
+        ∙ sym (rounded-canon binary64 known.pal.best_d)
+        ∙ ap (rounded binary64) bd_eq in
+    let sq_eq : canonicalize known.mul64.result ≡ mul binary64 (canonicalize d64_spec) (canonicalize d64_spec) =
+        known.mul64.ensures.value
+        ∙ ap (λ x. mul binary64 x x) d64_eq
+        ∙ sym (mul-canon-l binary64 d64_spec d64_spec)
+        ∙ sym (mul-canon-r binary64 (canonicalize d64_spec) d64_spec) in
+    let prev_err = bc4_err_prefix known.args.targets.now known.args.pal.now known.tex.t in
+    let sq_spec = mul binary64 (canonicalize d64_spec) (canonicalize d64_spec) in
+    let err_eq : canonicalize known.add64-err.result ≡ bc4_err_prefix known.args.targets.now known.args.pal.now known.t.result =
+        let u = ap (bc4_err_prefix known.args.targets.now known.args.pal.now) t_suc in
+        let inner : canonicalize known.add64-err.result ≡ add binary64 prev_err (canonicalize sq_spec) =
+            known.add64-err.ensures.value
+            ∙ sym (add-canon-l binary64 known.tex.err known.mul64.result)
+            ∙ sym (add-canon-r binary64 (canonicalize known.tex.err) known.mul64.result)
+            ∙ ap (λ e. add binary64 e (canonicalize known.mul64.result)) inv.2
+            ∙ ap (λ s. add binary64 prev_err s) sq_eq
+            ∙ sym (add-canon-r binary64 prev_err sq_spec) in
+        sym (canon-idem known.add64-err.result) ∙ ap canonicalize inner ∙ sym u in
+    let sels_step : (i : ℕ) → i < known.t.result → get_or (set known.tex.sels known.tex.t known.pal.best_sel) i 0 ≡ (bc4_f32_scan (get_or known.args.targets.now i canonical_nan) known.args.pal.now 7).1 =
+        λ i hi.
+            let cases : (i < known.tex.t) ⊎ (i ≡ known.tex.t) = omega in
+            elim cases
+                [ inl lt_i ↦
+                    get_or_set_other known.tex.sels known.tex.t i known.pal.best_sel 0 omega ∙ inv.3 i lt_i
+                | inr eq_i ↦
+                    let len_ok : known.tex.t < length known.tex.sels = grind (lengths, known.tex.sels-keeps_length, known.requires.2, known.tex-test.is) in
+                    let g = get_or_set_same known.tex.sels known.tex.t known.pal.best_sel 0 len_ok in
+                    grind only (eq_i, g, bs_eq)
+                ] in
+    (omega known.t.is, grind only (lengths, inv.1), err_eq, sels_step)

@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: Apache-2.0
+#![targets("x86_64-linux")]
+#![total]
+
+//! Verified 8-lane/16-lane SIMD optimized BC4 block encoding kernels for `richgel999/nntc`
+//! (`shared/bc_pack.h:95-176`). Bit-exact match to `nntc_base` under exact IEEE-754 contracts.
+
+use core::simd::prelude::*;
+use dsp_core::{add64, f32_to_f64, mul64};
+
+ghost { from native.List use get_or };
+ghost { from RattleIeee.Float use canonical_nan, canonicalize };
+
+#[inline(always)]
+pub fn bc4_ep_round_opt(k: u8, bits: u8) -> u8
+    requires { (4 ≤ bits) × (bits ≤ 8) × (k < 2 ^ bits) }
+    ensures { result ≡ specs.ep_round_spec k bits }
+{
+    let levels: u32 = (1_u32 << (bits as u32)) - 1_u32;
+    (((k as u32) * 255_u32 + (levels >> 1_u32)) / levels) as u8
+}
+
+/// 16-lane `u8x16` SIMD shift and min/max reduction for `bits` in `4..=8`.
+#[inline(never)]
+pub fn bc4_shift_minmax_opt(v: &[u8], bits: u8, ks: &mut [u8]) -> (u8, u8)
+    requires { (4 ≤ bits) × (bits ≤ 8) × (16 ≤ length v.now) × (16 ≤ length ks.old) }
+    ensures same_len { length ks.new ≡ length ks.old }
+    ensures kmin_eq { result.0 ≡ specs.kmin_prefix v.now (8 - bits) 15 }
+    ensures kmax_eq { result.1 ≡ specs.kmax_prefix v.now (8 - bits) 15 }
+    ensures ks_eq {
+        (i : ℕ) → i < 16 → get_or ks.new i 0 ≡ specs.shift_at v.now (8 - bits) i
+    }
+{
+    let shift: u8 = 8 - bits;
+    let vb: u8x16 = u8x16::from_slice(v);
+    let vk: u8x16 = vb >> u8x16::splat(shift);
+    vk.copy_to_slice(ks);
+    let kmin: u8 = vk.reduce_min();
+    let kmax: u8 = vk.reduce_max();
+    (kmin, kmax)
+}
+
+/// Hierarchical 3-bit × 16 BC4 block packer (pairs -> quads -> 24-bit halves -> u64).
+#[inline(always)]
+pub fn bc4_pack_opt(r0: u8, r1: u8, sels: &[u8]) -> u64
+    requires { 16 ≤ length sels.now }
+    ensures { result ≡ specs.bc4_block_spec r0 r1 sels.now }
+{
+    let s0: u64 = (sels[0] & 7) as u64;
+    let s1: u64 = (sels[1] & 7) as u64;
+    let s2: u64 = (sels[2] & 7) as u64;
+    let s3: u64 = (sels[3] & 7) as u64;
+    let s4: u64 = (sels[4] & 7) as u64;
+    let s5: u64 = (sels[5] & 7) as u64;
+    let s6: u64 = (sels[6] & 7) as u64;
+    let s7: u64 = (sels[7] & 7) as u64;
+    let s8: u64 = (sels[8] & 7) as u64;
+    let s9: u64 = (sels[9] & 7) as u64;
+    let s10: u64 = (sels[10] & 7) as u64;
+    let s11: u64 = (sels[11] & 7) as u64;
+    let s12: u64 = (sels[12] & 7) as u64;
+    let s13: u64 = (sels[13] & 7) as u64;
+    let s14: u64 = (sels[14] & 7) as u64;
+    let s15: u64 = (sels[15] & 7) as u64;
+
+    let p0: u64 = s0 + 8 * s1;
+    let p1: u64 = s2 + 8 * s3;
+    let p2: u64 = s4 + 8 * s5;
+    let p3: u64 = s6 + 8 * s7;
+    let lo24: u64 = (p0 + 64 * p1) + 4096 * (p2 + 64 * p3);
+
+    let p4: u64 = s8 + 8 * s9;
+    let p5: u64 = s10 + 8 * s11;
+    let p6: u64 = s12 + 8 * s13;
+    let p7: u64 = s14 + 8 * s15;
+    let hi24: u64 = (p4 + 64 * p5) + 4096 * (p6 + 64 * p7);
+
+    let pack48: u64 = lo24 + (hi24 << 24);
+    (r0 as u64) + ((r1 as u64) << 8) + (pack48 << 16)
+}
+
+#[inline(always)]
+fn abs_diff_f32x8(vp: f32x8, vt: f32x8) -> f32x8
+    ensures {
+        (l : ℕ) → l < 8 →
+            canonicalize (get_or result l canonical_nan)
+            ≡ canonicalize (specs.abs_diff_f32 (get_or vp l canonical_nan) (get_or vt l canonical_nan))
+    }
+{
+    (vp - vt).abs()
+}
+
+/// 2× 8-lane `f32x8` SIMD 16×8 nearest-entry search with exact IEEE-754 strict-`<`
+/// tie-breaking and sequential `f64` squared error accumulation matching `nntc_base`.
+#[inline(never)]
+pub fn bc4_select_8way_f32_opt(targets: &[f32], pal: &[f32], sels: &mut [u8]) -> f64
+    requires { (16 ≤ length targets.now) × (8 ≤ length pal.now) × (16 ≤ length sels.old) }
+    ensures same_len { length sels.new ≡ length sels.old }
+    ensures err_eq { canonicalize result ≡ specs.bc4_err_prefix targets.now pal.now 16 }
+    ensures sel_eq {
+        (i : ℕ) → i < 16 →
+            get_or sels.new i 0
+            ≡ (specs.bc4_f32_scan (get_or targets.now i canonical_nan) pal.now 7).1
+    }
+{
+    let vt0: f32x8 = f32x8::from_slice(targets);
+    let vt1: f32x8 = f32x8::from_slice(targets.split_at(8).1);
+
+    let vp0: f32x8 = f32x8::splat(pal[0]);
+    let mut bd0: f32x8 = abs_diff_f32x8(vp0, vt0);
+    let mut bd1: f32x8 = abs_diff_f32x8(vp0, vt1);
+    let mut bs0: u32x8 = u32x8::splat(0_u32);
+    let mut bs1: u32x8 = u32x8::splat(0_u32);
+
+    let mut i: usize = 1;
+    'pal: while i < 8 {
+        let vpi: f32x8 = f32x8::splat(pal[i]);
+        let vi: u32x8 = u32x8::splat(i as u32);
+        let d0: f32x8 = abs_diff_f32x8(vpi, vt0);
+        let d1: f32x8 = abs_diff_f32x8(vpi, vt1);
+        let m0 = d0.simd_lt(bd0);
+        let m1 = d1.simd_lt(bd1);
+        bd0 = m0.select(d0, bd0);
+        bd1 = m1.select(d1, bd1);
+        bs0 = m0.select(vi, bs0);
+        bs1 = m1.select(vi, bs1);
+        i += 1;
+    }
+
+    let (s_lo, s_hi) = sels.split_at_mut(8);
+    bs0.cast::<u8>().copy_to_slice(s_lo);
+    bs1.cast::<u8>().copy_to_slice(s_hi);
+
+    let a0 = bd0.to_array();
+    let a1 = bd1.to_array();
+    let mut err: f64 = 0.0;
+    let d0 = f32_to_f64(a0[0]); err = add64(err, mul64(d0, d0));
+    let d1 = f32_to_f64(a0[1]); err = add64(err, mul64(d1, d1));
+    let d2 = f32_to_f64(a0[2]); err = add64(err, mul64(d2, d2));
+    let d3 = f32_to_f64(a0[3]); err = add64(err, mul64(d3, d3));
+    let d4 = f32_to_f64(a0[4]); err = add64(err, mul64(d4, d4));
+    let d5 = f32_to_f64(a0[5]); err = add64(err, mul64(d5, d5));
+    let d6 = f32_to_f64(a0[6]); err = add64(err, mul64(d6, d6));
+    let d7 = f32_to_f64(a0[7]); err = add64(err, mul64(d7, d7));
+    let d8 = f32_to_f64(a1[0]); err = add64(err, mul64(d8, d8));
+    let d9 = f32_to_f64(a1[1]); err = add64(err, mul64(d9, d9));
+    let d10 = f32_to_f64(a1[2]); err = add64(err, mul64(d10, d10));
+    let d11 = f32_to_f64(a1[3]); err = add64(err, mul64(d11, d11));
+    let d12 = f32_to_f64(a1[4]); err = add64(err, mul64(d12, d12));
+    let d13 = f32_to_f64(a1[5]); err = add64(err, mul64(d13, d13));
+    let d14 = f32_to_f64(a1[6]); err = add64(err, mul64(d14, d14));
+    let d15 = f32_to_f64(a1[7]); err = add64(err, mul64(d15, d15));
+    err
+}
+
+#[test]
+fn test_opt_matches_base()
+    panics_only_if { ⊤ }
+{
+    assert!(bc4_ep_round_opt(0, 8) == nntc_base::bc4_ep_round_base(0, 8));
+    assert!(bc4_ep_round_opt(7, 4) == nntc_base::bc4_ep_round_base(7, 4));
+    assert!(bc4_ep_round_opt(13, 5) == nntc_base::bc4_ep_round_base(13, 5));
+
+    let v: [u8; 16] = [0, 17, 34, 51, 68, 85, 102, 119, 136, 153, 170, 187, 204, 221, 238, 255];
+    let mut kb: [u8; 16] = [0; 16];
+    let mut ko: [u8; 16] = [0; 16];
+    let (mn_b, mx_b) = nntc_base::bc4_shift_minmax_base(&v, 4, &mut kb);
+    let (mn_o, mx_o) = bc4_shift_minmax_opt(&v, 4, &mut ko);
+    assert!(mn_b == mn_o && mx_b == mx_o && kb[0] == ko[0] && kb[15] == ko[15]);
+
+    let pal: [f32; 8] = [2.0, 0.0, 12.0 / 7.0, 10.0 / 7.0, 8.0 / 7.0, 6.0 / 7.0, 4.0 / 7.0, 2.0 / 7.0];
+    let targets: [f32; 16] = [1.0; 16];
+    let mut sb: [u8; 16] = [0; 16];
+    let mut so: [u8; 16] = [0; 16];
+    let eb = nntc_base::bc4_select_8way_f32_base(&targets, &pal, &mut sb);
+    let eo = bc4_select_8way_f32_opt(&targets, &pal, &mut so);
+    assert!(eb == eo && sb[0] == so[0] && sb[15] == so[15]);
+    assert!(nntc_base::bc4_pack_base(2, 0, &sb) == bc4_pack_opt(2, 0, &so));
+}

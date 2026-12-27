@@ -1,0 +1,24 @@
+-- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use length, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from RattleIeee.Float use canonical_nan, canonicalize
+from native.List use get_or
+from Rattle.nntc_opt.crate.given use bc4_select_8way_f32_opt-given
+from Rattle.nntc_base.specs use bc4_f32_scan, clane_f32, lane_f32
+
+abbrev pub bc4_select_8way_f32_opt {𝓁} : bc4_select_8way_f32_opt-given {𝓁, _}
+bc4_select_8way_f32_opt = record {
+    pal = λ now.
+        (1 ≤ now.i) × (now.i ≤ 8)
+        × (length now.bd0 ≡ 8) × (length now.bd1 ≡ 8)
+        × (length now.bs0 ≡ 8) × (length now.bs1 ≡ 8)
+        × ((l : ℕ) → l < 8 →
+            (clane_f32 now.bd0 l ≡ (bc4_f32_scan (get_or now.targets.now l canonical_nan) now.pal.now (now.i - 1)).0)
+            × (get_or now.bs0 l 0 ≡ (bc4_f32_scan (get_or now.targets.now l canonical_nan) now.pal.now (now.i - 1)).1)
+            × (clane_f32 now.bd1 l ≡ (bc4_f32_scan (get_or now.targets.now (8 + l) canonical_nan) now.pal.now (now.i - 1)).0)
+            × (get_or now.bs1 l 0 ≡ (bc4_f32_scan (get_or now.targets.now (8 + l) canonical_nan) now.pal.now (now.i - 1)).1));
+    pal-measure = λ now. 8 - now.i;
+}
